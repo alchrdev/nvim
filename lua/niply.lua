@@ -1,30 +1,30 @@
-local vim = vim
+-- Niply — Minimalist Harpoon-inspired per-project file marks for Neovim 0.12+
 
 local M = {}
 
 local defaults = {
-  max_marks = 10,
+  max_marks = 9,
   persist_marks = true,
-  data_dir = vim.fn.stdpath("data") .. "/niply",
+  data_dir = vim.fn.stdpath('data') .. '/niply',
   menu = {
-    width = 60,
-    height = 15,
-    border = "rounded",
-    title = " Niply Marks ",
+    width = 64,
+    height = 14,
+    border = 'rounded',
+    title = ' Niply Marks ',
   },
   highlights = {
-    project_name = { fg = "#8fbcbb", bold = true },
-    separator = { fg = "#4c566a" },
-    mark_number = { fg = "#d08770", bold = true },
-    mark_path = { fg = "#e5e9f0" },
+    NiplyProjectName = { link = 'Title', default = true },
+    NiplySeparator = { link = 'Comment', default = true },
+    NiplyMarkNumber = { link = 'Number', default = true },
+    NiplyMarkPath = { link = 'Normal', default = true },
   },
   keymaps = {
-    add = "<leader>na",
-    remove = "<leader>nr",
-    menu = "<leader>nm",
-    clear = "<leader>nx",
-    show = "<leader>ns",
-    goto = true, -- map <leader>1..9
+    add = '<leader>na',
+    remove = '<leader>nr',
+    menu = '<leader>nm',
+    clear = '<leader>nx',
+    show = '<leader>ns',
+    goto = true, -- <leader>1..9
   },
 }
 
@@ -32,98 +32,100 @@ M.config = vim.deepcopy(defaults)
 M.state = {
   current_project = nil,
   marks_by_project = {},
-  autocmd_registered = false,
-  namespace = vim.api.nvim_create_namespace("niply_highlights"),
+  menu_win = nil,
+  augroup = vim.api.nvim_create_augroup('NiplyCore', { clear = true }),
+  ns = vim.api.nvim_create_namespace('niply_highlights'),
 }
 
-local function camel(name)
-  return name:gsub("_(.)", function(c)
-    return c:upper()
-  end):gsub("^%l", string.upper)
+local function notify(msg, level)
+  vim.notify('Niply: ' .. msg, level or vim.log.levels.INFO)
 end
 
-local function highlight_group(name)
-  return "Niply" .. camel(name)
+local function file_exists(path)
+  return path ~= nil and path ~= '' and vim.uv.fs_stat(path) ~= nil
+end
+
+local function normalize_path(path)
+  if not path or path == '' then return '' end
+  return vim.fs.normalize(vim.fn.fnamemodify(path, ':p'))
+end
+
+local function format_path(path)
+  local formatted = vim.fn.fnamemodify(path, ':~:.')
+  return (formatted and formatted ~= '') and formatted or path
 end
 
 local function setup_highlights()
-  for key, opts in pairs(M.config.highlights or {}) do
-    vim.api.nvim_set_hl(0, highlight_group(key), vim.tbl_extend("force", opts, { default = true }))
-  end
-end
-
-local function ensure_data_dir()
-  if M.config.persist_marks then
-    vim.fn.mkdir(M.config.data_dir, "p")
+  for group, opts in pairs(M.config.highlights or {}) do
+    vim.api.nvim_set_hl(0, group, opts)
   end
 end
 
 local function safe_project_name(path)
-  return (path or ""):gsub("[/\\:]", "_"):gsub("^_+", "")
+  return (path or ''):gsub('[/\\:]', '_'):gsub('^_+', '')
 end
 
 local function get_marks_file(project_root)
-  if not (M.config.persist_marks and project_root and project_root ~= "") then
+  if not (M.config.persist_marks and project_root and project_root ~= '') then
     return nil
   end
-  return string.format("%s/%s_marks.json", M.config.data_dir, safe_project_name(project_root))
+  return string.format('%s/%s_marks.json', M.config.data_dir, safe_project_name(project_root))
 end
 
 local function detect_project_root()
-  local bufname = vim.api.nvim_buf_get_name(0)
-  local start_dir = bufname ~= "" and vim.fs.dirname(bufname) or vim.fn.getcwd()
-
-  local clients = vim.lsp.get_clients({ bufnr = 0 })
-  for _, client in ipairs(clients) do
+  for _, client in ipairs(vim.lsp.get_clients({ bufnr = 0 })) do
     local root = client.config and client.config.root_dir
-    if root and root ~= "" then
+    if root and root ~= '' then
       return vim.fs.normalize(root)
     end
   end
 
-  local git_root = vim.fs.find(".git", { path = start_dir, upward = true, type = "directory" })[1]
-  if git_root then
-    return vim.fs.dirname(git_root)
+  local git_root = vim.fs.root(0, '.git')
+  if git_root and git_root ~= '' then
+    return vim.fs.normalize(git_root)
   end
 
-  return vim.fn.getcwd()
+  return vim.fs.normalize(vim.fn.getcwd())
 end
 
 local function load_marks_from_disk(project)
   local file = get_marks_file(project)
-  if not file or vim.fn.filereadable(file) == 0 then
-    return {}
-  end
-  local ok, content = pcall(vim.fn.readfile, file)
-  if not ok or #content == 0 then
-    return {}
-  end
-  local ok2, data = pcall(vim.fn.json_decode, table.concat(content, "\n"))
-  if not ok2 or type(data) ~= "table" then
-    return {}
-  end
-  local filtered = {}
+  if not file_exists(file) then return {} end
+
+  local ok, lines = pcall(vim.fn.readfile, file)
+  if not ok or type(lines) ~= 'table' or #lines == 0 then return {} end
+
+  local ok2, data = pcall(vim.json.decode, table.concat(lines, '\n'))
+  if not ok2 or type(data) ~= 'table' then return {} end
+
+  local valid = {}
   for _, path in ipairs(data) do
-    if vim.fn.filereadable(path) == 1 then
-      table.insert(filtered, path)
+    if type(path) == 'string' and file_exists(path) then
+      table.insert(valid, normalize_path(path))
     end
   end
-  return filtered
+  return valid
 end
 
 local function save_marks_to_disk(project, marks)
   local file = get_marks_file(project)
-  if not file then
-    return
-  end
-  local ok, json = pcall(vim.fn.json_encode, marks)
+  if not file then return end
+
+  pcall(vim.fn.mkdir, M.config.data_dir, 'p')
+  local ok, encoded = pcall(vim.json.encode, marks)
   if not ok then
-    vim.notify("Niply: failed to encode marks", vim.log.levels.ERROR)
-    return
+    return notify('failed to encode marks', vim.log.levels.ERROR)
   end
-  local ok2, err = pcall(vim.fn.writefile, { json }, file)
-  if not ok2 or err == false then
-    vim.notify("Niply: failed to write marks file", vim.log.levels.ERROR)
+
+  local tmp = file .. '.tmp'
+  local ok_write = pcall(vim.fn.writefile, { encoded }, tmp)
+  if not ok_write then
+    return notify('failed to write marks file', vim.log.levels.ERROR)
+  end
+  local ok_ren = pcall(os.rename, tmp, file)
+  if not ok_ren then
+    pcall(vim.fn.writefile, { encoded }, file)
+    pcall(os.remove, tmp)
   end
 end
 
@@ -141,196 +143,220 @@ local function get_marks()
   return M.state.marks_by_project[project], project
 end
 
-local function normalize_path(path)
-  return vim.fn.fnamemodify(path or "", ":p")
-end
-
-local function format_path(path)
-  local formatted = vim.fn.fnamemodify(path, ":~:.")
-  if not formatted or formatted == "" then
-    formatted = path
-  end
-  return formatted
-end
-
 local function render_menu_lines(project, marks, width)
-  local lines = {}
-  table.insert(lines, string.format("Project: %s", vim.fn.fnamemodify(project, ":t")))
-  table.insert(lines, string.rep("─", math.max(2, width - 2)))
+  local lines = {
+    'Project: ' .. vim.fn.fnamemodify(project, ':t'),
+    string.rep('─', math.max(2, width - 2)),
+  }
   for idx, file in ipairs(marks) do
     local path = format_path(file)
     if #path > width - 8 then
-      path = "..." .. path:sub(-(width - 11))
+      path = '…' .. path:sub(-(width - 9))
     end
-    table.insert(lines, string.format("%d: %s", idx, path))
+    table.insert(lines, string.format('%d: %s', idx, path))
   end
   return lines
 end
 
-local function apply_menu_highlights(buf, marks)
-  vim.api.nvim_buf_clear_namespace(buf, M.state.namespace, 0, -1)
-  vim.api.nvim_buf_add_highlight(buf, M.state.namespace, highlight_group("project_name"), 0, 0, -1)
-  vim.api.nvim_buf_add_highlight(buf, M.state.namespace, highlight_group("separator"), 1, 0, -1)
+local function apply_menu_highlights(buf, lines)
+  vim.api.nvim_buf_clear_namespace(buf, M.state.ns, 0, -1)
+  local function hl(row, col, end_col, group)
+    vim.api.nvim_buf_set_extmark(buf, M.state.ns, row, col, {
+      end_col = end_col,
+      hl_group = group,
+    })
+  end
 
-  for idx = 1, #marks do
-    local line = idx + 1
-    local text = vim.api.nvim_buf_get_lines(buf, line, line + 1, false)[1] or ""
-    local colon = text:find(":")
+  if lines[1] then hl(0, 0, #lines[1], 'NiplyProjectName') end
+  if lines[2] then hl(1, 0, #lines[2], 'NiplySeparator') end
+
+  for row = 2, #lines - 1 do
+    local text = lines[row + 1] or ''
+    local colon = text:find(':')
     if colon then
-      vim.api.nvim_buf_add_highlight(buf, M.state.namespace, highlight_group("mark_number"), line, 0, colon)
-      vim.api.nvim_buf_add_highlight(buf, M.state.namespace, highlight_group("mark_path"), line, colon + 1, -1)
+      hl(row, 0, colon, 'NiplyMarkNumber')
+      if colon + 1 < #text then
+        hl(row, colon + 1, #text, 'NiplyMarkPath')
+      end
     end
   end
 end
 
-local function open_menu()
+local function close_menu()
+  if M.state.menu_win and vim.api.nvim_win_is_valid(M.state.menu_win) then
+    vim.api.nvim_win_close(M.state.menu_win, true)
+  end
+  M.state.menu_win = nil
+end
+
+function M.toggle_menu()
+  if M.state.menu_win and vim.api.nvim_win_is_valid(M.state.menu_win) then
+    return close_menu()
+  end
+
   local marks, project = get_marks()
   if #marks == 0 then
-    vim.notify("Niply: no marks in this project", vim.log.levels.INFO)
-    return
+    return notify('no marks in this project')
   end
 
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].filetype = "niplymenu"
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = 'niplymenu'
 
-  local width = M.config.menu.width
-  local height = math.min(#marks + 2, M.config.menu.height)
-  local opts = {
-    relative = "editor",
+  local width = math.min(M.config.menu.width, math.max(30, vim.o.columns - 4))
+  local function compute_height()
+    return math.min(#marks + 2, math.max(4, M.config.menu.height))
+  end
+
+  local height = compute_height()
+  local lines = render_menu_lines(project, marks, width)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
     width = width,
     height = height,
-    row = math.floor((vim.o.lines - height) / 2),
-    col = math.floor((vim.o.columns - width) / 2),
-    style = "minimal",
+    row = math.max(1, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    style = 'minimal',
     border = M.config.menu.border,
     title = M.config.menu.title,
-    title_pos = "center",
-  }
+    title_pos = 'center',
+    footer = ' <CR>:open  J/K:reorder  x:del  1-9:jump  q:close ',
+    footer_pos = 'center',
+  })
 
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, render_menu_lines(project, marks, width))
-  vim.bo[buf].modifiable = false
-  local win = vim.api.nvim_open_win(buf, true, opts)
+  M.state.menu_win = win
+  vim.wo[win].cursorline = true
+  vim.wo[win].wrap = false
   vim.api.nvim_win_set_cursor(win, { 3, 0 })
-  apply_menu_highlights(buf, marks)
+  apply_menu_highlights(buf, lines)
 
-  local function close()
+  local function refresh(target_row)
+    local updated = render_menu_lines(project, marks, width)
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, updated)
+    vim.bo[buf].modifiable = false
+    apply_menu_highlights(buf, updated)
+
     if vim.api.nvim_win_is_valid(win) then
-      vim.api.nvim_win_close(win, true)
+      local h = compute_height()
+      pcall(vim.api.nvim_win_set_config, win, {
+        relative = 'editor',
+        width = width,
+        height = h,
+        row = math.max(1, math.floor((vim.o.lines - h) / 2) - 1),
+        col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+      })
+      local row = target_row or vim.api.nvim_win_get_cursor(win)[1]
+      row = math.max(3, math.min(row, #marks + 2))
+      vim.api.nvim_win_set_cursor(win, { row, 0 })
     end
   end
 
   local function open_at_cursor()
-    local cursor = vim.api.nvim_win_get_cursor(win)
-    local index = cursor[1] - 2
-    local file = marks[index]
+    local idx = vim.api.nvim_win_get_cursor(win)[1] - 2
+    local file = marks[idx]
     if file then
-      close()
-      vim.cmd.edit(vim.fn.fnameescape(file))
-    else
-      vim.notify("Niply: invalid selection", vim.log.levels.ERROR)
-    end
-  end
-
-  local function refresh_buffer()
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, render_menu_lines(project, marks, width))
-    vim.bo[buf].modifiable = false
-    apply_menu_highlights(buf, marks)
-    local cursor = vim.api.nvim_win_get_cursor(win)
-    local max_line = #marks + 2
-    if cursor[1] > max_line then
-      vim.api.nvim_win_set_cursor(win, { max_line, 0 })
+      close_menu()
+      if file_exists(file) then
+        vim.cmd.edit(vim.fn.fnameescape(file))
+      else
+        notify('file no longer exists: ' .. format_path(file), vim.log.levels.WARN)
+      end
     end
   end
 
   local function remove_at_cursor()
-    local cursor = vim.api.nvim_win_get_cursor(win)
-    local index = cursor[1] - 2
-    if index < 1 or not marks[index] then
-      return
-    end
-    local removed = table.remove(marks, index)
+    local idx = vim.api.nvim_win_get_cursor(win)[1] - 2
+    if idx < 1 or not marks[idx] then return end
+    local removed = table.remove(marks, idx)
     save_marks_to_disk(project, marks)
     if #marks == 0 then
-      close()
-      vim.notify("Niply: no marks left", vim.log.levels.INFO)
-      return
+      close_menu()
+      return notify('no marks left')
     end
-    refresh_buffer()
-    vim.notify("Niply: removed mark " .. format_path(removed), vim.log.levels.INFO)
+    refresh(idx + 2)
+    notify('removed mark ' .. format_path(removed))
   end
 
-  local function move(direction)
-    local cursor = vim.api.nvim_win_get_cursor(win)
-    local line = cursor[1]
-    if direction == "up" and line > 3 then
-      vim.api.nvim_win_set_cursor(win, { line - 1, 0 })
-    elseif direction == "down" and line < #marks + 2 then
-      vim.api.nvim_win_set_cursor(win, { line + 1, 0 })
-    end
+  local function move_cursor(delta)
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local next_row = math.max(3, math.min(#marks + 2, row + delta))
+    vim.api.nvim_win_set_cursor(win, { next_row, 0 })
   end
 
-  local mappings = {
-    ["<CR>"] = open_at_cursor,
+  local function reorder(delta)
+    local idx = vim.api.nvim_win_get_cursor(win)[1] - 2
+    local target = idx + delta
+    if idx < 1 or target < 1 or target > #marks then return end
+    marks[idx], marks[target] = marks[target], marks[idx]
+    save_marks_to_disk(project, marks)
+    refresh(target + 2)
+  end
+
+  local map_opts = { buffer = buf, nowait = true, silent = true }
+  local keys = {
+    ['<CR>'] = open_at_cursor,
     o = open_at_cursor,
-    ["<Space>"] = open_at_cursor,
-    q = close,
-    ["<Esc>"] = close,
+    ['<Space>'] = open_at_cursor,
+    q = close_menu,
+    ['<Esc>'] = close_menu,
+    ['<C-c>'] = close_menu,
     x = remove_at_cursor,
     dd = remove_at_cursor,
-    ["<Del>"] = remove_at_cursor,
-    j = function()
-      move("down")
-    end,
-    k = function()
-      move("up")
-    end,
-    ["<Down>"] = function()
-      move("down")
-    end,
-    ["<Up>"] = function()
-      move("up")
-    end,
+    ['<Del>'] = remove_at_cursor,
+    j = function() move_cursor(1) end,
+    k = function() move_cursor(-1) end,
+    ['<Down>'] = function() move_cursor(1) end,
+    ['<Up>'] = function() move_cursor(-1) end,
+    J = function() reorder(1) end,
+    K = function() reorder(-1) end,
+    ['<M-Down>'] = function() reorder(1) end,
+    ['<M-Up>'] = function() reorder(-1) end,
   }
 
-  for lhs, rhs in pairs(mappings) do
-    vim.keymap.set("n", lhs, rhs, { buffer = buf, noremap = true, silent = true, nowait = true })
+  for lhs, rhs in pairs(keys) do
+    vim.keymap.set('n', lhs, rhs, map_opts)
   end
 
-  for i = 1, math.min(#marks, 9) do
-    vim.keymap.set("n", tostring(i), function()
-      close()
-      M.nav_file(i)
-    end, { buffer = buf, noremap = true, silent = true, nowait = true })
+  for i = 1, 9 do
+    vim.keymap.set('n', tostring(i), function()
+      if marks[i] then
+        close_menu()
+        M.nav_file(i)
+      end
+    end, map_opts)
   end
-end
 
-local function notify(msg, level)
-  vim.notify("Niply: " .. msg, level or vim.log.levels.INFO)
+  vim.api.nvim_create_autocmd({ 'BufWipeout', 'WinLeave' }, {
+    group = M.state.augroup,
+    buffer = buf,
+    once = true,
+    callback = close_menu,
+  })
 end
 
 function M.add_mark()
   local marks, project = get_marks()
   local file = normalize_path(vim.api.nvim_buf_get_name(0))
-  if file == "" then
-    notify("cannot mark unnamed buffer", vim.log.levels.WARN)
-    return
+  if file == '' then
+    return notify('cannot mark unnamed buffer', vim.log.levels.WARN)
   end
   for idx, path in ipairs(marks) do
     if path == file then
-      notify(string.format("file already marked (#%d)", idx))
-      return
+      return notify(string.format('file already marked (#%d)', idx))
     end
   end
   if #marks >= M.config.max_marks then
-    notify("maximum marks reached (" .. M.config.max_marks .. ")", vim.log.levels.WARN)
-    return
+    return notify('maximum marks reached (' .. M.config.max_marks .. ')', vim.log.levels.WARN)
   end
   table.insert(marks, file)
   save_marks_to_disk(project, marks)
-  notify("marked #" .. #marks .. ": " .. format_path(file))
+  notify('marked #' .. #marks .. ': ' .. format_path(file))
 end
 
 function M.remove_mark()
@@ -340,102 +366,97 @@ function M.remove_mark()
     if path == file then
       table.remove(marks, idx)
       save_marks_to_disk(project, marks)
-      notify("unmarked: " .. format_path(file))
-      return
+      return notify('unmarked: ' .. format_path(file))
     end
   end
-  notify("file not in marks", vim.log.levels.WARN)
+  notify('file not in marks', vim.log.levels.WARN)
 end
 
 function M.nav_file(idx)
-  local marks = get_marks()
+  local marks, project = get_marks()
   local target = marks[idx]
-  if target then
-    vim.cmd.edit(vim.fn.fnameescape(target))
-  else
-    notify(string.format("mark #%d does not exist", idx), vim.log.levels.ERROR)
+  if not target then
+    return notify(string.format('mark #%d does not exist', idx), vim.log.levels.WARN)
   end
+  if not file_exists(target) then
+    table.remove(marks, idx)
+    save_marks_to_disk(project, marks)
+    return notify('removed stale mark: ' .. format_path(target), vim.log.levels.WARN)
+  end
+  vim.cmd.edit(vim.fn.fnameescape(target))
 end
 
 function M.clear_marks()
   local marks, project = get_marks()
   if #marks == 0 then
-    notify("no marks to clear")
-    return
+    return notify('no marks to clear')
   end
-  local choice = vim.fn.confirm(string.format("Clear all %d marks?", #marks), "&Yes\n&No", 2)
+  local choice = vim.fn.confirm(string.format('Clear all %d marks?', #marks), '&Yes\n&No', 2)
   if choice == 1 then
     vim.tbl_clear(marks)
     save_marks_to_disk(project, marks)
-    notify("cleared marks for project")
+    notify('cleared marks for project')
   end
 end
 
 function M.show_marks()
   local marks = get_marks()
   if #marks == 0 then
-    notify("no marks in this project")
-    return
+    return notify('no marks in this project')
   end
-  local lines = { "Marks for " .. format_path(M.state.current_project) }
+  local lines = { 'Marks for ' .. format_path(M.state.current_project) }
   for idx, file in ipairs(marks) do
-    table.insert(lines, string.format("%d: %s", idx, format_path(file)))
+    table.insert(lines, string.format('%d: %s', idx, format_path(file)))
   end
-  notify(table.concat(lines, "\n"))
-end
-
-M.toggle_menu = open_menu
-
-local function map(lhs, rhs, desc)
-  vim.keymap.set("n", lhs, rhs, { desc = desc, silent = true })
+  notify(table.concat(lines, '\n'))
 end
 
 local function setup_keymaps()
   local maps = M.config.keymaps
-  if maps == false then
-    return
+  if maps == false then return end
+  local function map(lhs, rhs, desc)
+    if lhs then vim.keymap.set('n', lhs, rhs, { desc = desc, silent = true }) end
   end
-  if maps.add then
-    map(maps.add, M.add_mark, "Niply: add mark")
-  end
-  if maps.remove then
-    map(maps.remove, M.remove_mark, "Niply: remove mark")
-  end
-  if maps.menu then
-    map(maps.menu, M.toggle_menu, "Niply: quick menu")
-  end
-  if maps.clear then
-    map(maps.clear, M.clear_marks, "Niply: clear marks")
-  end
-  if maps.show then
-    map(maps.show, M.show_marks, "Niply: list marks")
-  end
+
+  map(maps.add, M.add_mark, 'Niply: add mark')
+  map(maps.remove, M.remove_mark, 'Niply: remove mark')
+  map(maps.menu, M.toggle_menu, 'Niply: toggle menu')
+  map(maps.clear, M.clear_marks, 'Niply: clear marks')
+  map(maps.show, M.show_marks, 'Niply: list marks')
+
   if maps.goto then
     for i = 1, 9 do
-      map(string.format("<leader>%d", i), function()
-        M.nav_file(i)
-      end, string.format("Niply: goto mark %d", i))
+      map(string.format('<leader>%d', i), function() M.nav_file(i) end, string.format('Niply: goto mark %d', i))
     end
   end
 end
 
 function M.setup(opts)
-  M.config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts or {})
-  ensure_data_dir()
+  M.config = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+  if M.config.persist_marks then
+    pcall(vim.fn.mkdir, M.config.data_dir, 'p')
+  end
   setup_highlights()
-  if M.config.persist_marks and not M.state.autocmd_registered then
-    vim.api.nvim_create_autocmd("VimLeavePre", {
+
+  vim.api.nvim_clear_autocmds({ group = M.state.augroup })
+  vim.api.nvim_create_autocmd('ColorScheme', {
+    group = M.state.augroup,
+    callback = setup_highlights,
+  })
+
+  if M.config.persist_marks then
+    vim.api.nvim_create_autocmd('VimLeavePre', {
+      group = M.state.augroup,
       callback = function()
-        if M.state.current_project and M.state.marks_by_project[M.state.current_project] then
-          save_marks_to_disk(M.state.current_project, M.state.marks_by_project[M.state.current_project])
+        local proj = M.state.current_project
+        if proj and M.state.marks_by_project[proj] then
+          save_marks_to_disk(proj, M.state.marks_by_project[proj])
         end
       end,
     })
-    M.state.autocmd_registered = true
   end
+
   setup_keymaps()
 end
-
-M.setup()
 
 return M
